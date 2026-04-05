@@ -1,8 +1,51 @@
 ﻿module internal Renamer
 
 open System.Collections.Generic
+open System.Text.RegularExpressions
 open Ast
 open Analyzer
+
+// Regex that matches either ".identifier" (field access) or standalone "identifier".
+// Negative lookbehind (?<![0-9]) prevents matching the 'e' in "1e-3" as an identifier.
+let private directiveTokenRe = Regex(@"\.([A-Za-z_]\w*)|(?<![0-9])([A-Za-z_]\w*)", RegexOptions.Compiled)
+
+/// Extract macro parameter names from a #define value string.
+/// For "#define foo(x,y,z) body", the value is "(x,y,z) body".
+/// Returns (set of param names, body-start index in value).
+let private parseMacroParams (value: string) =
+    if value.Length > 0 && value.[0] = '(' then
+        let closeParen = value.IndexOf(')')
+        if closeParen > 0 then
+            let paramStr = value.[1..closeParen-1]
+            let paramNames = paramStr.Split(',') |> Array.map (fun s -> s.Trim()) |> Set.ofArray
+            paramNames, closeParen + 1
+        else Set.empty, 0
+    else Set.empty, 0
+
+/// Collect standalone identifier names referenced in #define macro bodies.
+/// These identifiers must not be renamed because macros are text-substitution
+/// and can't track scope-dependent renames. Field accesses (.name) and macro
+/// parameter names are excluded — fields are handled by member rename fixup.
+/// GLSL keywords, builtin types, and builtin functions are also excluded since
+/// the renamer never renames them anyway.
+let private collectMacroBodyIdents (shaders: Shader[]) =
+    let idents = HashSet<string>()
+    for shader in shaders do
+        for tl in shader.code do
+            match tl with
+            | TLDirective(["#define"; _; value], _) ->
+                let macroParams, bodyStart = parseMacroParams value
+                let body = if bodyStart > 0 then value.[bodyStart..] else value
+                for m in directiveTokenRe.Matches(body) do
+                    if m.Groups.[2].Success then // standalone identifier (not dot-access)
+                        let name = m.Groups.[2].Value
+                        if not (macroParams.Contains name)
+                           && not (Builtin.keywords.Contains name)
+                           && not (Builtin.builtinTypes.Contains name)
+                           && not (Builtin.builtinFunctions.Contains name) then
+                            idents.Add(name) |> ignore
+            | _ -> ()
+    idents |> Seq.toList
 
 type Signature = {
     str: string
@@ -309,6 +352,31 @@ type private RenamerVisitor(options: Options.Options) =
             let env = renType env fct.retType
             // In the function body, we use an env that allows shadowing unused outer decls.
             let envForBody = env.onEnterScope env body
+
+            // Collect type names used in the function arguments so they can't be
+            // shadowed by argument renaming. Without this, a struct type like `x`
+            // used in `inout x param` could be reused as a parameter name in the
+            // same signature, causing GLSL TYPE_NAME vs IDENTIFIER conflicts.
+            let argTypeNames = [
+                for (ty, _) in fct.args do
+                    match ty.name with
+                    | TypeName id -> yield id.Name
+                    | _ -> ()
+            ]
+            let envForBody =
+                if argTypeNames.IsEmpty then envForBody
+                else
+                    // Resolve type names through the OUTER env's identRenames
+                    // (envForBody may have removed unused mappings via shadowVariables)
+                    let resolvedNames = argTypeNames |> List.choose (fun n ->
+                        match env.identRenames.TryFind n with
+                        | Some resolved -> Some resolved
+                        | None -> Some n)
+                    // Remove these names from availableNames to prevent reuse
+                    let protectedSet = Set.ofList resolvedNames
+                    let filteredAvailable = envForBody.availableNames |> List.filter (fun n -> not (protectedSet.Contains n))
+                    envForBody.Update(envForBody.identRenames, envForBody.funOverloads, filteredAvailable)
+
             // Use the function body's env to rename arguments (they can shadow unused top level names).
             let envForType = Some env // Use the top level env to rename the argument types! (In the body env the type names might have been removed.)
             let envForBody = renList envForBody (renDecl (FunctionArgument fct) envForType) fct.args
@@ -504,6 +572,175 @@ type private RenamerImpl(options: Options.Options) =
         let mutable env = Env.Create([], [], false, newUniqueId numberOfUsedIdents, fun env _ -> env)
         renameAsts shaders env
 
+    // --- Directive body fixup: propagate identifier renames into #define bodies ---
+
+    // Regex that matches either ".identifier" (field access) or standalone "identifier".
+    // Negative lookbehind (?<![0-9]) prevents matching the 'e' in "1e-3" as an identifier.
+    let tokenRe = Regex(@"\.([A-Za-z_]\w*)|(?<![0-9])([A-Za-z_]\w*)", RegexOptions.Compiled)
+
+    /// Walk all Ident objectsin the AST and collect old→new rename pairs,
+    /// separated into identRenames (variables/functions/structs/types) and
+    /// memberRenames (struct fields accessed via dot).
+    /// When the same OldName maps to different NewNames across scopes,
+    /// that entry is removed (ambiguous, not safe to rename in macros).
+    let collectRenames (shaders: Shader[]) =
+        let identRenames = Dictionary<string, string>()
+        let identConflicts = HashSet<string>()
+        let memberRenames = Dictionary<string, string>()
+        let memberConflicts = HashSet<string>()
+        let addIdent (id: Ident) =
+            if not (identConflicts.Contains id.OldName) then
+                match identRenames.TryGetValue(id.OldName) with
+                | true, existing when existing <> id.Name ->
+                    // Same old name maps to different new names — ambiguous, skip
+                    identRenames.Remove(id.OldName) |> ignore
+                    identConflicts.Add(id.OldName) |> ignore
+                | true, _ -> () // same mapping, no conflict
+                | false, _ ->
+                    // Record the mapping (even identity ones, to detect future conflicts)
+                    identRenames.[id.OldName] <- id.Name
+        let addMember (id: Ident) =
+            if not (memberConflicts.Contains id.OldName) then
+                match memberRenames.TryGetValue(id.OldName) with
+                | true, existing when existing <> id.Name ->
+                    memberRenames.Remove(id.OldName) |> ignore
+                    memberConflicts.Add(id.OldName) |> ignore
+                | true, _ -> ()
+                | false, _ ->
+                    memberRenames.[id.OldName] <- id.Name
+        let rec visitExpr = function
+            | Int _ | Float _ | VerbatimExp _ -> ()
+            | Var id -> addIdent id
+            | Op _ -> ()
+            | FunCall(e, args) -> visitExpr e; List.iter visitExpr args
+            | Subscript(e, idx) -> visitExpr e; Option.iter visitExpr idx
+            | Dot(e, field) -> visitExpr e; addMember field
+            | Cast(id, e) -> addIdent id; visitExpr e
+            | VectorExp el -> List.iter visitExpr el
+        let rec visitStmt = function
+            | Block sl -> List.iter visitStmt sl
+            | Decl(ty, vars) ->
+                visitTypeSpec ty.name
+                for v in vars do
+                    addIdent v.name
+                    Option.iter visitExpr v.init
+                    List.iter visitExpr v.sizes
+            | Expr e -> visitExpr e
+            | If(cond, th, el) ->
+                visitExpr cond; visitStmt th; Option.iter visitStmt el
+            | ForD(d, cond, inc, body) ->
+                let ty, vars = d
+                visitTypeSpec ty.name
+                for v in vars do addIdent v.name; Option.iter visitExpr v.init; List.iter visitExpr v.sizes
+                Option.iter visitExpr cond; Option.iter visitExpr inc; visitStmt body
+            | ForE(init, cond, inc, body) ->
+                Option.iter visitExpr init; Option.iter visitExpr cond
+                Option.iter visitExpr inc; visitStmt body
+            | While(cond, body) | DoWhile(cond, body) -> visitExpr cond; visitStmt body
+            | Jump(_, e) -> Option.iter visitExpr e
+            | Verbatim _ | Directive _ -> ()
+            | Switch(e, cases) ->
+                visitExpr e
+                for (label, sl) in cases do
+                    match label with Case ce -> visitExpr ce | Default -> ()
+                    List.iter visitStmt sl
+        and visitTypeSpec = function
+            | TypeName id -> addIdent id
+            | TypeBlock stru ->
+                Option.iter addIdent stru.name
+                for m in stru.members do
+                    match m with
+                    | MemberVariable(ty, vars) ->
+                        visitTypeSpec ty.name
+                        for v in vars do addMember v.name
+                    | Method(ft, body) -> addIdent ft.fName; visitStmt body
+        let visitTopLevel = function
+            | Function(ft, body) ->
+                addIdent ft.fName
+                visitTypeSpec ft.retType.name
+                for (ty, vars) in ft.args do visitTypeSpec ty.name; for v in vars do addIdent v.name
+                visitStmt body
+            | TLDecl(ty, vars) ->
+                visitTypeSpec ty.name; for v in vars do addIdent v.name
+            | TypeDecl stru ->
+                Option.iter addIdent stru.name
+                for m in stru.members do
+                    match m with
+                    | MemberVariable(ty, vars) ->
+                        visitTypeSpec ty.name
+                        for v in vars do addMember v.name
+                    | Method(ft, body) -> addIdent ft.fName; visitStmt body
+            | TLVerbatim _ | TLDirective _ | Precision _ -> ()
+        for shader in shaders do
+            List.iter visitTopLevel shader.code
+        identRenames, memberRenames
+
+    /// Extract macro parameter names from a #define value string.
+    /// For "#define foo(x,y,z) body", the value is "(x,y,z) body".
+    /// Returns (set of param names, body-start index in value).
+    let parseMacroParams (value: string) =
+        if value.Length > 0 && value.[0] = '(' then
+            let closeParen = value.IndexOf(')')
+            if closeParen > 0 then
+                let paramStr = value.[1..closeParen-1]
+                let paramNames = paramStr.Split(',') |> Array.map (fun s -> s.Trim()) |> Set.ofArray
+                paramNames, closeParen + 1
+            else Set.empty, 0
+        else Set.empty, 0
+
+    /// Apply rename maps to tokens in a string.
+    /// ".identifier" patterns use memberRenames (field access, ignoring macroParams).
+    /// Standalone identifiers use identRenames (excluding macroParams).
+    let applyRenamesToText
+            (identRenames: Dictionary<string, string>)
+            (memberRenames: Dictionary<string, string>)
+            (macroParams: Set<string>)
+            (text: string) =
+        tokenRe.Replace(text, fun m ->
+            if m.Groups.[1].Success then
+                // Dot-access: ".fieldName" — use memberRenames, ignore macroParams
+                let fieldName = m.Groups.[1].Value
+                match memberRenames.TryGetValue(fieldName) with
+                | true, newName -> "." + newName
+                | false, _ ->
+                    // Field might also be in identRenames (e.g. same name used as both field and var)
+                    match identRenames.TryGetValue(fieldName) with
+                    | true, newName when not (macroParams.Contains fieldName) -> "." + newName
+                    | _ -> m.Value
+            else
+                // Standalone identifier — use identRenames, skip macroParams
+                let word = m.Groups.[2].Value
+                if macroParams.Contains word then word
+                else
+                    match identRenames.TryGetValue(word) with
+                    | true, newName -> newName
+                    | false, _ -> word)
+
+    /// Fix up all #define directive bodies in the shader code, applying renames.
+    let fixupDirectives identRenames memberRenames (code: TopLevel list) =
+        code |> List.map (fun tl ->
+            match tl with
+            | TLDirective(["#define"; name; value], loc) ->
+                let macroParams, bodyStart = parseMacroParams value
+                if bodyStart > 0 then
+                    let paramPart = value.[..bodyStart-1]
+                    let bodyPart = value.[bodyStart..]
+                    let newBody = applyRenamesToText identRenames memberRenames macroParams bodyPart
+                    TLDirective(["#define"; name; paramPart + newBody], loc)
+                else
+                    let newValue = applyRenamesToText identRenames memberRenames Set.empty value
+                    TLDirective(["#define"; name; newValue], loc)
+            | _ -> tl)
+
+    /// Apply directive fixup to all shaders in-place by rebuilding their code lists.
+    let fixupAllDirectives (shaders: Shader[]) =
+        let identRenames, memberRenames = collectRenames shaders
+        if identRenames.Count > 0 || memberRenames.Count > 0 then
+            for i in 0 .. shaders.Length - 1 do
+                shaders.[i] <- { shaders.[i] with code = fixupDirectives identRenames memberRenames shaders.[i].code }
+
+    // --- End directive body fixup ---
+
     member _.rename shaders =
         // First we rename each identifier into a unique number, getting them out of the way
         // for analyzing the frequency of each letter in the shader.
@@ -533,6 +770,18 @@ type private RenamerImpl(options: Options.Options) =
                 Env.Create(names, fieldNames, allowOverloading, optimizeContext contextTable, shadowVariables)
         env <- env.DontRenameList options.noRenamingList
         env.exportedNames.Value <- exportedNames
-        renameAsts shaders env
+        let exportedNames = renameAsts shaders env
 
-let rename options = RenamerImpl(options).rename
+        // Propagate renames into #define macro bodies by walking the AST
+        fixupAllDirectives shaders
+
+        exportedNames
+
+let rename options (shaders: Shader[]) =
+    // Freeze identifiers referenced in #define macro bodies to prevent
+    // scope-dependent rename conflicts (macros are text-substitution).
+    let macroBodyIdents = collectMacroBodyIdents shaders
+    let options =
+        if macroBodyIdents.IsEmpty then options
+        else { options with Options.noRenamingList = options.noRenamingList @ macroBodyIdents }
+    RenamerImpl(options).rename shaders

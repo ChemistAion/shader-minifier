@@ -100,6 +100,8 @@
 --no-remove-unused -o tests/unit/externals.expected tests/unit/externals.frag
 --no-remove-unused -o tests/unit/qualifiers.expected tests/unit/qualifiers.frag
 --no-remove-unused -o tests/unit/macros.expected --no-inlining tests/unit/macros.frag
+--no-remove-unused --no-inlining -o tests/unit/macro_rename.frag.expected tests/unit/macro_rename.frag
+--no-remove-unused -o tests/unit/struct_param.frag.expected tests/unit/struct_param.frag
 --no-remove-unused --format indented -o tests/unit/switch.expected tests/unit/switch.frag
 --no-remove-unused --format indented -o tests/unit/forbidden.expected tests/unit/forbidden.frag
 --format c-variables -o tests/real/heart.frag.expected tests/real/heart.frag

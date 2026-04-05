@@ -1,0 +1,21 @@
+// Generated with Shader Minifier 1.5.1 (https://github.com/laurentlb/Shader_Minifier/)
+#ifndef MACRO_RENAME_FRAG_EXPECTED_
+# define MACRO_RENAME_FRAG_EXPECTED_
+
+const char *macro_rename_frag =
+ "#define SET_HIT(p,d,m){hit.i=p;hit.t=d;hit.d=m;hit.o=id;}\n"
+ "struct E{"
+   "vec3 i;"
+   "float t;"
+   "int d;"
+   "int o;"
+ "};"
+ "void T(inout E hit,vec3 d,int id)"
+ "{"
+   "float i=length(d)-1.;"
+   "if(i<hit.t)"
+     "SET_HIT(d,i,1);"
+ "}"
+ "void main(){}";
+
+#endif // MACRO_RENAME_FRAG_EXPECTED_

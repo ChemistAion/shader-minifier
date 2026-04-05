@@ -270,6 +270,9 @@ type PrinterImpl(withLocations) =
         | ForD(init, cond, inc, body) ->
             let cond = exprToSOpt indent "" cond
             let inc = exprToSOpt indent "" inc
+            // Workaround: glslang doesn't properly close for-init scope when
+            // the body is a braceless if-statement. Keep braces in that case.
+            let body = match body with If _ -> Block [body] | _ -> body
             out "for(%s;%s;%s)%s" (declToS indent init) cond inc (stmtToSInd indent body)
         | ForE(init, cond, inc, body) ->
             let cond = exprToSOpt indent "" cond

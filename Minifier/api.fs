@@ -40,7 +40,7 @@ type Minifier(options, files) =
         if options.noRenaming then
             shaders, [||]
         else
-            let exportedNames = Renamer.rename options (Seq.toArray shaders) |> List.toArray
+            let exportedNames = Renamer.rename options shaders |> List.toArray
             vprintf "Identifiers renamed. "; printSize shaders
             shaders, exportedNames
 
